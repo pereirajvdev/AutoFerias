@@ -4,6 +4,10 @@ Automação de Férias — versão refatorada e otimizada.
 Uso:
     python main.py planilha.xlsx            # execução normal
     python main.py planilha.xlsx --sec      # Modo para levantamento por secretaria
+    python main.py planilha.xlsx --saida "<pasta>"
+        # grava o resultado em <pasta>/<nome da planilha>; a planilha de origem não é alterada
+    python main.py planilha.xlsx --registros "<arquivo.json>"
+        # processa SOMENTE os servidores listados: {"registros": ["João da Silva", "12345"]}
     python main.py planilha.xlsx --perf     # com relatório de desempenho
     python main.py planilha.xlsx --verbose  # logs detalhados de janelas
     python main.py planilha.xlsx --fluxo-legado
@@ -23,10 +27,12 @@ Principais ideias da refatoração (detalhes no relatório de entrega):
 
 import argparse
 import ctypes
+import json
 import os
 import re
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from functools import lru_cache, wraps
@@ -223,6 +229,11 @@ def log(mensagem=""):
 def log_detalhe(mensagem):
     if VERBOSO:
         print(mensagem)
+
+
+def log_erro(mensagem):
+    """Erro de uso/validação: vai para o stderr (o AutoArquivo o exibe em vermelho)."""
+    print(f"[ERRO] {mensagem}", file=sys.stderr)
 
 
 # ============================================================
@@ -1116,7 +1127,7 @@ def _marcar_incompleto(texto):
 
 
 @cronometrar("interpretar_excel_final")
-def interpretar_excel_final(planilha, data_limite=None):
+def interpretar_excel_final(planilha, data_limite=None, linhas=None):
     """
     Coluna C (resultado) -> coluna D (períodos) e limpa a coluna E.
 
@@ -1126,6 +1137,9 @@ def interpretar_excel_final(planilha, data_limite=None):
     separados por '; '. Períodos incompletos são descartados; o único caso
     em que '(Incompleto)' permanece é quando não há nenhum período
     completo para listar (então entra o primeiro período, marcado).
+
+    ``linhas`` (usado por --registros): conjunto de números de linha. Quando
+    informado, só essas linhas são interpretadas; as demais não são tocadas.
     """
     log("\nInterpretando resultados da coluna C...")
 
@@ -1135,6 +1149,9 @@ def interpretar_excel_final(planilha, data_limite=None):
         min_col=3,
         max_col=5,
     ):
+        if linhas is not None and celula_c.row not in linhas:
+            continue
+
         resultado = celula_c.value
 
         if resultado is None or not str(resultado).strip():
@@ -1182,7 +1199,7 @@ def interpretar_excel_final(planilha, data_limite=None):
 
 @cronometrar("verificar_prazo")
 @cronometrar("verificar_prazo")
-def verificar_prazo(planilha, modo_sec=False):
+def verificar_prazo(planilha, modo_sec=False, linhas=None):
     """
     Coluna D: período aquisitivo interpretado.
     Coluna E: "Incompleto" quando o fim do período cai a partir do
@@ -1190,6 +1207,8 @@ def verificar_prazo(planilha, modo_sec=False):
 
     Em modo_sec a indicação já está na própria coluna D (texto
     '(Incompleto)'), então a coluna E é apenas limpa, como sempre foi.
+
+    ``linhas`` (usado por --registros): só essas linhas são verificadas/limpas.
     """
     hoje = datetime.today()
     mes_atual = (hoje.year, hoje.month)
@@ -1197,6 +1216,9 @@ def verificar_prazo(planilha, modo_sec=False):
     incompletos = 0
 
     for _celula_c, celula_d, celula_e in planilha.iter_rows(min_col=3, max_col=5):
+        if linhas is not None and _celula_c.row not in linhas:
+            continue
+
         celula_e.value = None
 
         if modo_sec:
@@ -1263,6 +1285,218 @@ def coletar_pessoas(planilha):
 
 
 # ============================================================
+# ENTRADAS: --saida E --registros
+# ============================================================
+
+class ErroEntrada(Exception):
+    """Argumento inválido (mensagem pronta para o usuário)."""
+
+
+_RE_RUIDO_MATRICULA = re.compile(r"[.\s\-/_]")
+
+
+def _chave_nome(texto):
+    """Chave de comparação de nomes: ignora caixa, acentos e espaços repetidos."""
+    sem_acentos = "".join(
+        c for c in unicodedata.normalize("NFKD", str(texto))
+        if not unicodedata.combining(c)
+    )
+    return " ".join(sem_acentos.split()).casefold()
+
+
+def _chave_matricula(valor):
+    """'1.234', 1234, 1234.0 e '01234' -> '1234'. None se não for uma matrícula."""
+    if valor is None or isinstance(valor, bool):
+        return None
+
+    if isinstance(valor, float):
+        if not valor.is_integer():
+            return None
+
+        valor = int(valor)
+
+    if isinstance(valor, int) and valor < 0:
+        return None
+
+    texto = _RE_RUIDO_MATRICULA.sub("", str(valor))
+
+    if not re.fullmatch(r"[0-9]+", texto):
+        return None
+
+    return texto.lstrip("0") or "0"
+
+
+@dataclass
+class FiltroRegistros:
+    """Servidores a processar (--registros), já sem repetições."""
+
+    nomes: dict = field(default_factory=dict)        # chave -> texto original
+    matriculas: dict = field(default_factory=dict)   # chave -> texto original
+    duplicados: int = 0
+
+    @property
+    def total(self):
+        return len(self.nomes) + len(self.matriculas)
+
+
+def carregar_registros(caminho):
+    """
+    Lê e valida o JSON de --registros: {"registros": ["Nome", "12345", ...]}.
+
+    Cada item é uma matrícula (número, ou texto só com dígitos e . - / _) ou um
+    nome. Repetições (mesmo nome sem distinção de acentos/caixa, ou mesma
+    matrícula) são unidas. Levanta ErroEntrada com mensagem clara.
+    """
+    arquivo = Path(caminho)
+
+    try:
+        existe = arquivo.exists()
+        eh_arquivo = arquivo.is_file()
+    except OSError as erro:
+        raise ErroEntrada(f"Arquivo de registros inacessível: {arquivo} ({erro})") from erro
+
+    if not existe:
+        raise ErroEntrada(f"Arquivo de registros não encontrado: {arquivo}")
+
+    if not eh_arquivo:
+        raise ErroEntrada(f"O caminho de --registros não é um arquivo: {arquivo}")
+
+    try:
+        conteudo = arquivo.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as erro:
+        raise ErroEntrada(
+            f"Não foi possível ler o arquivo de registros {arquivo}: {erro}"
+        ) from erro
+
+    try:
+        dados = json.loads(conteudo)
+    except ValueError as erro:
+        raise ErroEntrada(f"JSON inválido em {arquivo}: {erro}") from erro
+
+    if not isinstance(dados, dict) or not isinstance(dados.get("registros"), list):
+        raise ErroEntrada(
+            f'Estrutura inválida em {arquivo}. Esperado: {{"registros": ["Nome", "12345"]}}.'
+        )
+
+    itens = dados["registros"]
+
+    if not itens:
+        raise ErroEntrada(f"A lista de registros está vazia em {arquivo}.")
+
+    filtro = FiltroRegistros()
+
+    for posicao, item in enumerate(itens, start=1):
+        if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+            raise ErroEntrada(
+                f"Registro #{posicao} inválido ({item!r}): use texto (nome ou matrícula) ou número."
+            )
+
+        texto = str(item).strip()
+        matricula = _chave_matricula(item)
+
+        if matricula is not None:
+            destino, chave = filtro.matriculas, matricula
+        else:
+            if isinstance(item, (int, float)):
+                raise ErroEntrada(f"Registro #{posicao} inválido ({item!r}): matrícula deve ser inteira e positiva.")
+
+            if not any(c.isalpha() for c in texto):
+                raise ErroEntrada(f"Registro #{posicao} inválido ({item!r}): informe um nome ou uma matrícula.")
+
+            destino, chave = filtro.nomes, _chave_nome(texto)
+
+        if chave in destino:
+            filtro.duplicados += 1
+        else:
+            destino[chave] = texto
+
+    return filtro
+
+
+def filtrar_pessoas(planilha, pessoas, filtro):
+    """
+    Seleciona, entre as linhas da planilha, as que casam com --registros:
+    nome na coluna B (sem distinguir caixa/acentos) ou matrícula na coluna A.
+
+    Uma linha é selecionada uma única vez, mesmo que casem nome E matrícula.
+    Retorna (selecionadas, ausentes): ``ausentes`` são os registros do JSON que
+    não correspondem a nenhuma linha.
+    """
+    selecionadas = []
+    nomes_achados = set()
+    matriculas_achadas = set()
+
+    for linha, nome in pessoas:
+        chave_nome = _chave_nome(nome)
+        chave_mat = _chave_matricula(planilha.cell(linha, 1).value)
+
+        por_nome = chave_nome in filtro.nomes
+        por_matricula = chave_mat is not None and chave_mat in filtro.matriculas
+
+        if not (por_nome or por_matricula):
+            continue
+
+        if por_nome:
+            nomes_achados.add(chave_nome)
+
+        if por_matricula:
+            matriculas_achadas.add(chave_mat)
+
+        selecionadas.append((linha, nome))
+
+    ausentes = [
+        (texto, "nome") for chave, texto in filtro.nomes.items()
+        if chave not in nomes_achados
+    ] + [
+        (texto, "matrícula") for chave, texto in filtro.matriculas.items()
+        if chave not in matriculas_achadas
+    ]
+
+    return selecionadas, ausentes
+
+
+def _mesmo_arquivo(a, b):
+    try:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+    except OSError:
+        return False
+
+
+def preparar_destino(planilha, saida):
+    """
+    Define onde o resultado será gravado.
+
+    Sem --saida: na própria planilha (comportamento de sempre). Com --saida: em
+    <saida>/<nome da planilha>, criando a pasta se preciso; a planilha de
+    origem não é alterada. Se --saida for a própria pasta da planilha, o
+    resultado vai para a própria planilha (mesmo caso do modo normal).
+    Salvamento em lotes, arquivo temporário (.~tmp) e cópia de segurança
+    (_recuperado_) usam sempre este mesmo destino.
+    """
+    if saida is None:
+        return planilha
+
+    pasta = Path(saida).expanduser()
+
+    try:
+        if pasta.exists() and not pasta.is_dir():
+            raise ErroEntrada(f"--saida deve ser uma pasta, mas é um arquivo: {pasta}")
+
+        pasta.mkdir(parents=True, exist_ok=True)
+    except OSError as erro:
+        raise ErroEntrada(f"Não foi possível criar/acessar a pasta de saída {pasta}: {erro}") from erro
+
+    destino = pasta / planilha.name
+
+    if _mesmo_arquivo(destino, planilha):
+        log("A pasta de saída é a da própria planilha: o resultado será gravado nela.")
+        return planilha
+
+    log(f"Resultado será salvo em: {destino}")
+    return destino
+
+
+# ============================================================
 # ORQUESTRAÇÃO
 # ============================================================
 
@@ -1316,14 +1550,14 @@ def fase_recuperacao_matriculas(sessao, pessoas):
     return False
 
 
-def finalizar(sessao, pessoas, interrompido, data_limite=None):
+def finalizar(sessao, pessoas, interrompido, data_limite=None, linhas=None):
     """Interpreta datas, completa matrículas, aplica status e salva."""
     salvador = sessao.salvador
     planilha = sessao.planilha
 
     try:
-        interpretar_excel_final(planilha, data_limite)
-        verificar_prazo(planilha, modo_sec=data_limite is not None)
+        interpretar_excel_final(planilha, data_limite, linhas)
+        verificar_prazo(planilha, modo_sec=data_limite is not None, linhas=linhas)
         salvador.marcar()
 
         # Quem não teve a matrícula lida no 1º passe (erro no meio do fluxo
@@ -1363,9 +1597,22 @@ def finalizar(sessao, pessoas, interrompido, data_limite=None):
 
 
 def executar(args):
+    """Retorna o código de saída: 0 normal; 1 sem correspondência; 2 argumento inválido."""
     if not args.planilha.exists():
         log(f"Planilha não encontrada: {args.planilha}")
-        return
+        return 0
+
+    # Argumentos novos validados ANTES de abrir a planilha ou tocar na interface.
+    try:
+        filtro = (
+            carregar_registros(args.registros)
+            if args.registros is not None
+            else None
+        )
+        destino = preparar_destino(args.planilha, args.saida)
+    except ErroEntrada as erro:
+        log_erro(erro)
+        return 2
 
     pyautogui.PAUSE = PAUSA_PYAUTOGUI
 
@@ -1373,7 +1620,7 @@ def executar(args):
         workbook = load_workbook(args.planilha)
 
     planilha = workbook.active
-    salvador = Salvador(workbook, args.planilha)
+    salvador = Salvador(workbook, destino)
     sessao = Sessao(
         planilha=planilha,
         salvador=salvador,
@@ -1382,9 +1629,37 @@ def executar(args):
 
     pessoas = []
     interrompido = False
+    linhas = None            # None = todas as linhas (sem --registros)
+    finalizar_execucao = True
 
     try:
         pessoas = coletar_pessoas(planilha)
+
+        if filtro is not None:
+            pessoas, ausentes = filtrar_pessoas(planilha, pessoas, filtro)
+            linhas = {linha for linha, _nome in pessoas}
+
+            log(
+                f"Registros informados: {filtro.total} "
+                f"({len(filtro.nomes)} nome(s), {len(filtro.matriculas)} matrícula(s))."
+            )
+
+            if filtro.duplicados:
+                log(f"{filtro.duplicados} registro(s) repetido(s) ignorado(s).")
+
+            for texto, tipo in ausentes:
+                log(f"[AVISO] Registro não encontrado na planilha ({tipo}): {texto}")
+
+            if any(tipo == "matrícula" for _texto, tipo in ausentes):
+                log(
+                    "Obs.: matrícula só é localizada se já estiver na coluna A; "
+                    "use o nome para os demais."
+                )
+
+            if not pessoas:
+                log_erro("Nenhum dos registros informados foi encontrado na planilha. Nada foi processado.")
+                finalizar_execucao = False
+                return 1
 
         if not pessoas:
             log("Nenhum nome encontrado na coluna B.")
@@ -1398,11 +1673,13 @@ def executar(args):
 
     finally:
         try:
-            finalizar(sessao, pessoas, interrompido, args.sec)
+            if finalizar_execucao:
+                finalizar(sessao, pessoas, interrompido, args.sec, linhas)
         finally:
             workbook.close()
 
     log("\nProcessamento finalizado.")
+    return 0
 
 
 def _data_br(valor):
@@ -1439,6 +1716,27 @@ def main():
         ),
     )
     parser.add_argument(
+        "--saida",
+        type=Path,
+        default=None,
+        metavar="PASTA",
+        help=(
+            "Pasta onde o resultado é gravado (criada se não existir), com o "
+            "mesmo nome da planilha. A planilha de origem não é alterada. "
+            "Sem --saida, a própria planilha é atualizada."
+        ),
+    )
+    parser.add_argument(
+        "--registros",
+        type=Path,
+        default=None,
+        metavar="ARQUIVO.json",
+        help=(
+            "JSON {\"registros\": [\"Nome\", \"12345\"]} com nomes (coluna B) "
+            "ou matrículas (coluna A) a processar. Os demais são ignorados."
+        ),
+    )
+    parser.add_argument(
         "--perf",
         action="store_true",
         help="Exibe o relatório de desempenho ao final.",
@@ -1464,14 +1762,15 @@ def main():
 
     # Medido aqui (e não por decorator) porque --perf só é conhecido agora.
     with medir("main"):
-        executar(args)
+        return executar(args)
 
 
 def _ponto_de_entrada():
     inicio_execucao = time.perf_counter()
+    codigo = 0
 
     try:
-        main()
+        codigo = main() or 0
     except KeyboardInterrupt:
         print("\nProcessamento interrompido pelo usuário.")
     finally:
@@ -1484,6 +1783,8 @@ def _ponto_de_entrada():
 
             imprimir_relatorio_tempos(tempo_total)
 
+    return codigo
+
 
 if __name__ == "__main__":
-    _ponto_de_entrada()
+    sys.exit(_ponto_de_entrada())
