@@ -1146,6 +1146,7 @@ def interpretar_excel_final(planilha, data_limite=None, linhas=None):
     interpretadas = 0
 
     for celula_c, celula_d, celula_e in planilha.iter_rows(
+        min_row=2,
         min_col=3,
         max_col=5,
     ):
@@ -1215,7 +1216,9 @@ def verificar_prazo(planilha, modo_sec=False, linhas=None):
 
     incompletos = 0
 
-    for _celula_c, celula_d, celula_e in planilha.iter_rows(min_col=3, max_col=5):
+    for _celula_c, celula_d, celula_e in planilha.iter_rows(
+        min_row=2, min_col=3, max_col=5
+    ):
         if linhas is not None and _celula_c.row not in linhas:
             continue
 
@@ -1272,7 +1275,7 @@ def coletar_pessoas(planilha):
     """Lista (linha, nome) a partir da coluna B, numa única passagem."""
     pessoas = []
 
-    for (celula,) in planilha.iter_rows(min_col=2, max_col=2):
+    for (celula,) in planilha.iter_rows(min_row=2, min_col=2, max_col=2):
         valor = celula.value
 
         if valor is not None:
