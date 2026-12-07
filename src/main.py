@@ -848,6 +848,7 @@ class Sessao:
     ultima_matricula: object = None
     matriculas: set = field(default_factory=set)   # linhas com matrícula lida
     status: dict = field(default_factory=dict)     # linha -> status do Menu
+    pesquisar_por_matricula: bool = False
 
 
 # ============================================================
@@ -855,7 +856,7 @@ class Sessao:
 # ============================================================
 
 @cronometrar("pesquisar_servidor")
-def pesquisar_servidor(nome, proximo=False):
+def pesquisar_servidor(nome, proximo=False, matricula=None):
     """
     Menu -> Pesquisa -> cola o nome -> Enter, Enter -> volta ao Menu.
     Ao retornar, o Menu está com foco e exibindo o servidor pesquisado.
@@ -870,9 +871,24 @@ def pesquisar_servidor(nome, proximo=False):
     hwnd = exigir_janela(TITULO_PESQUISA, timeout=TIMEOUT_PESQUISA)
     focar_janela(hwnd)
 
-    log(f"Pesquisando servidor: {nome}")
-
-    _colocar_na_area_de_transferencia(nome)
+    if matricula is not None:
+        log(f"Pesquisando pela matrícula: {matricula}")
+        janela = HwndWrapper(hwnd)
+        controles = janela.descendants()
+        radio = next(
+            (c for c in controles if c.window_text() == "&Matrícula" and c.class_name() == "TRadioButton"),
+            None,
+        )
+        campo = next((c for c in controles if c.class_name() == "TEdit"), None)
+        if radio is None or campo is None:
+            raise RuntimeError("Não foi possível localizar o rádio Matrícula ou o campo de pesquisa.")
+        radio.set_focus()
+        radio.click()
+        campo.set_focus()
+        _colocar_na_area_de_transferencia(str(matricula))
+    else:
+        log(f"Pesquisando servidor: {nome}")
+        _colocar_na_area_de_transferencia(nome)
     atalho("ctrl", "v")
     
     time.sleep(0.1)
@@ -943,7 +959,11 @@ def lerMatricula(nome, numero_linha, sessao):
     log(f"\nLendo matrícula de: {nome}")
 
     try:
-        pesquisar_servidor(nome)
+        matricula_busca = (
+            _matricula_para_pesquisa(sessao.planilha.cell(numero_linha, 1).value)
+            if sessao.pesquisar_por_matricula else None
+        )
+        pesquisar_servidor(nome, matricula=matricula_busca)
     except JanelaNaoEncontrada as erro:
         log(f"{erro}")
         return False
@@ -976,7 +996,10 @@ def processar_pessoa(nome, numero_linha, sessao):
     log(f"Linha {numero_linha}: {nome}")
 
     # ETAPAS 1-4: Menu -> Pesquisa -> pesquisar -> Menu.
-    pesquisar_servidor(nome)
+    matricula = _matricula_para_pesquisa(sessao.planilha.cell(numero_linha, 1).value) if sessao.pesquisar_por_matricula else None
+    if sessao.pesquisar_por_matricula and matricula is None:
+        raise ErroEntrada(f"Matrícula inválida na linha {numero_linha}: {sessao.planilha.cell(numero_linha, 1).value!r}")
+    pesquisar_servidor(nome, matricula=matricula)
 
     # Matrícula e status já estão na tela: lê agora, evitando uma segunda
     # pesquisa deste mesmo servidor na fase seguinte.
@@ -985,7 +1008,7 @@ def processar_pessoa(nome, numero_linha, sessao):
 
     if status.strip() == "03 - Demitido":     
 
-        pesquisar_servidor(nome, True)
+        pesquisar_servidor(nome, True, matricula)
         status = get_status(nome, numero_linha, sessao)
 
         print(f"Deveria estar na {TITULO_MENU}")
@@ -1329,6 +1352,12 @@ def _chave_matricula(valor):
     return texto.lstrip("0") or "0"
 
 
+def _matricula_para_pesquisa(valor):
+    """Converte matrícula válida para o formato usado pelo sistema: seis dígitos."""
+    chave = _chave_matricula(valor)
+    return chave.zfill(6) if chave is not None else None
+
+
 @dataclass
 class FiltroRegistros:
     """Servidores a processar (--registros), já sem repetições."""
@@ -1628,6 +1657,7 @@ def executar(args):
         planilha=planilha,
         salvador=salvador,
         ler_menu_junto=not args.fluxo_legado,
+        pesquisar_por_matricula=args.matriculas,
     )
 
     pessoas = []
@@ -1664,11 +1694,27 @@ def executar(args):
                 finalizar_execucao = False
                 return 1
 
+        if args.matriculas:
+            invalidas = [
+                (linha, planilha.cell(linha, 1).value)
+                for linha, _nome in pessoas
+                if _matricula_para_pesquisa(planilha.cell(linha, 1).value) is None
+            ]
+            if invalidas:
+                detalhes = ", ".join(f"linha {linha}: {valor!r}" for linha, valor in invalidas[:10])
+                raise ErroEntrada(f"Matrícula ausente ou inválida na coluna A ({detalhes}).")
+            log("Modo de pesquisa: MATRÍCULA (coluna A).")
+
         if not pessoas:
             log("Nenhum nome encontrado na coluna B.")
         else:
             log(f"Total de pessoas: {len(pessoas)}")
             interrompido = fase_consulta(sessao, pessoas)
+
+    except ErroEntrada as erro:
+        log_erro(erro)
+        finalizar_execucao = False
+        return 2
 
     except INTERRUPCOES:
         log("\nProcessamento interrompido pelo usuário.")
@@ -1738,6 +1784,11 @@ def main():
             "JSON {\"registros\": [\"Nome\", \"12345\"]} com nomes (coluna B) "
             "ou matrículas (coluna A) a processar. Os demais são ignorados."
         ),
+    )
+    parser.add_argument(
+        "--matriculas",
+        action="store_true",
+        help="Pesquisa cada servidor pela matrícula informada na coluna A.",
     )
     parser.add_argument(
         "--perf",
